@@ -21,7 +21,7 @@
     "description": "联系人备注",
     "type": "list",
     "default": [],
-    "hint": "每行一条，格式 QQ号或群号 = 显示名。优先级高于 AstrHe 关系本与平台昵称。"
+    "hint": "每行一条，格式 QQ号或群号 = 显示名。优先于本地联系人的备注和平台昵称。"
   },
   "group_batch_window_sec": {
     "description": "消息合并等待秒数",
@@ -343,8 +343,14 @@
         "description": "判定模式",
         "type": "string",
         "default": "decision_api",
-        "options": ["decision_api", "llm"],
-        "labels": ["专用决策接口", "AstrBot 对话模型（三维 0-4 评分）"],
+        "options": [
+          "decision_api",
+          "llm"
+        ],
+        "labels": [
+          "专用决策接口",
+          "AstrBot 对话模型（三维 0-4 评分）"
+        ],
         "hint": "选择专用决策接口或 AstrBot 已配置的对话模型；必需参数未填全时门卫直接不启用。"
       },
       "provider_id": {
@@ -361,7 +367,11 @@
         "description": "接口协议",
         "type": "string",
         "default": "gemini_decisions",
-        "options": ["gemini_decisions", "systemone", "openai_decisions"],
+        "options": [
+          "gemini_decisions",
+          "systemone",
+          "openai_decisions"
+        ],
         "labels": [
           "Gemini Decisions（POST /v1beta/decisions · x-goog-api-key）",
           "SystemOne（POST /v1/systemone · Bearer）",

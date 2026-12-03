@@ -8,12 +8,25 @@ import json
 import re
 import time
 import weakref
-from dataclasses import dataclass, field
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from .active_gate import ActiveAttentionGate, is_active_gate_configured
+from astrbot.api.event import MessageChain
+from astrbot.core.agent.message import TextPart, dump_messages
+from astrbot.core.agent.runtime import AgentPermissions
+from astrbot.core.agent_input import matches_provider_wake_prefix, prepare_agent_input
+from astrbot.core.astr_agent_runtime.main_agent.builder import build_main_agent
+from astrbot.core.astr_agent_runtime.main_agent.config import MainAgentBuildConfig
+from astrbot.core.astr_agent_runtime.main_agent.request import collect_initial_request
+from astrbot.core.platform.agent_wakeup_event import AgentWakeupEvent
+from astrbot.core.platform.message_session import MessageSession
+from astrbot.core.provider.entities import ProviderRequest
+from astrbot.core.star.star_tools import StarTools
+
+from .alarms import MiaAlarms
 from .config import (
     DEFAULT_HEARTBEAT_PROMPT,
     STANDALONE_HEARTBEAT_PROMPT,
@@ -21,7 +34,7 @@ from .config import (
     is_in_quiet_window,
     load_irmia_config,
 )
-from .cron_bridge import install_cron_patch, is_cron_event, uninstall_cron_patch
+from .cron_bridge import is_cron_event
 from .heartbeat import HeartbeatEngine, HeartbeatFiring
 from .inbox import GroupBatcher, evaluate_channel_message
 from .mention import build_mention_notice
@@ -46,42 +59,6 @@ from .vision import VisionStore
 from .vision_describe import Captioner
 from .vision_keep import keep_event_images
 from .wake_summary import build_wake_material, summarize_wake
-
-try:
-    from astrbot.api.event import MessageChain
-except Exception:  # pragma: no cover - 单测无 AstrBot 环境时的轻量兜底
-
-    @dataclass
-    class MessageChain:  # type: ignore[no-redef]
-        chain: list[Any] = field(default_factory=list)
-
-        def get_plain_text(self) -> str:
-            return "".join(str(getattr(item, "text", item)) for item in self.chain)
-
-
-try:
-    from astrbot.core.agent.message import TextPart
-except Exception:  # pragma: no cover - 单测无 pydantic_core/AstrBot 环境时的轻量兜底
-
-    @dataclass
-    class TextPart:  # type: ignore[no-redef]
-        text: str
-        type: str = "text"
-        _no_save: bool = False
-
-        def mark_as_temp(self) -> "TextPart":
-            self._no_save = True
-            return self
-
-
-try:
-    from astrbot.core.cron.events import CronMessageEvent
-    from astrbot.core.platform.message_session import MessageSession
-    from astrbot.core.star.star_tools import StarTools
-except Exception:  # pragma: no cover - 单元测试环境兼容
-    CronMessageEvent = object  # type: ignore[assignment,misc]
-    MessageSession = None  # type: ignore[assignment]
-    StarTools = None  # type: ignore[assignment]
 
 PLUGIN_NAME = "astrbot_plugin_astrmia"
 SEND_OK_PREFIX = "Message sent to session"
@@ -123,12 +100,8 @@ def _parse_conv_history(conv: Any) -> list[Any]:
     return []
 
 
-class HeartbeatWakeEvent(CronMessageEvent):  # type: ignore[misc]
+class HeartbeatWakeEvent(AgentWakeupEvent):
     """心跳与手动静默唤醒用的事件：send 全部丢弃，只有工具能对外说话。"""
-
-    def __init__(self, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
-        self.role = "admin"
 
     async def send(self, message: Any) -> None:
         """丢弃正文。心跳自言自语不该发到窗口。"""
@@ -144,15 +117,8 @@ class HeartbeatWakeEvent(CronMessageEvent):  # type: ignore[misc]
 
 
 def is_internal_silent_event(event: Any) -> bool:
-    """判断是否是 AstrHe 夜间复盘这类内部事件；是就完全让路。"""
-    if event is None:
-        return True
-    if event.__class__.__name__ == "SilentNightEvent":
-        return True
-    try:
-        return str(event.get_platform_name() or "") == "astrhe"
-    except Exception:
-        return False
+    """无外部事件时不运行聊天钩子。"""
+    return event is None
 
 
 def _collect_event_image_urls(event: Any) -> list[str]:
@@ -253,22 +219,14 @@ class IrmiaRuntime:
         config: dict[str, Any] | None,
         logger: Any,
         data_dir: Path | None = None,
-        astrhe_db_path: Path | None = None,
     ) -> None:
         self.context = context
         self._raw_config = config if config is not None else {}
         self.logger = logger
 
-        resolved_dir = (
-            Path(data_dir)
-            if data_dir is not None
-            else (
-                Path(StarTools.get_data_dir(PLUGIN_NAME))
-                if StarTools is not None
-                else Path("data") / "plugin_data" / PLUGIN_NAME
-            )
-        )
-        self.store = IrmiaStore(resolved_dir, astrhe_db_path=astrhe_db_path)
+        resolved_dir = Path(data_dir) if data_dir is not None else Path(StarTools.get_data_dir(PLUGIN_NAME))
+        self.store = IrmiaStore(resolved_dir)
+        self.alarms = MiaAlarms(self.store, context, self.tz_name)
         self.batcher = GroupBatcher()
         self.topic_summarizer = TopicSummarizer(self.store, context, logger)
         self.vision_store = VisionStore(
@@ -322,6 +280,13 @@ class IrmiaRuntime:
         self._sync_tool_descriptions(c)
         return c
 
+    def _active_astrhe(self):
+        lookup = getattr(self.context, "get_registered_star", None)
+        star = lookup("astrbot_plugin_astrhe") if lookup else None
+        if star is not None and star.activated and star.star_cls is not None:
+            return star.star_cls.runtime
+        return None
+
     def tz_name(self) -> str:
         """读取 AstrBot 配置的时区，缺省为 Asia/Shanghai。"""
         try:
@@ -344,13 +309,13 @@ class IrmiaRuntime:
         """启动存储、注册工具、清理过期识图缓存并开启呼吸心跳循环。"""
         self._install_send_message_patch()
         await self.store.open()
+        self.alarms.restore_interrupted()
         self._auto_master_umo = (
             await self.store.get_kv("auto_master_umo", "")
         ).strip()
         await asyncio.to_thread(self.vision_store.open)
         await self._maybe_cleanup_vision(self.cfg())
         self._register_tools()
-        install_cron_patch(self)
         self._start_heartbeat_loop()
         dist = self.heartbeat.distribution()
         self.logger.info(
@@ -361,7 +326,6 @@ class IrmiaRuntime:
     async def terminate(self) -> None:
         """停止心跳循环、等待后台任务收尾并关闭存储。"""
         self._uninstall_send_message_patch()
-        uninstall_cron_patch(self)
         if self._heartbeat_task is not None:
             self._heartbeat_task.cancel()
             try:
@@ -572,12 +536,21 @@ class IrmiaRuntime:
             return
 
         umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
-        if not umo or umo.startswith(("astrhe:", "cron:", "irmia:")):
+        if not umo or umo.startswith(("cron:", "irmia:")):
             return
 
         pid, mtype, session_id = parse_umo(umo)
         if not pid or not mtype:
             return
+
+        if isinstance(event, AgentWakeupEvent):
+            return
+        raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
+        if pid and event.get_platform_name() == "aiocqhttp" and isinstance(raw, dict):
+            if raw.get("post_type") == "notice":
+                if raw.get("notice_type") in {"group_recall", "friend_recall"} and raw.get("message_id"):
+                    await self.store.recall_message(umo, str(raw["message_id"]))
+                return
 
         text, is_platform_at, self_id = extract_event_text_and_at(
             event, cfg.quote_preview_chars
@@ -841,12 +814,61 @@ class IrmiaRuntime:
                     self._flush_unconsumed_buffered_chain(ev)
                 )
             )
-        if not await self.resolve_master_umo():
+        if event.get_extra("irmia_wake") or event.get_extra("irmia_own_alarm") or event.get_extra("irmia_native_cron"):
+            return
+        if is_cron_event(event):
+            if await self._run_owned_alarm(event) or await self._run_unbound_cron(event):
+                event.stop_event()
+            return
+        master_umo = await self.resolve_master_umo()
+        if not master_umo:
             return
         if await self._acquire_brain():
-            asyncio.current_task().add_done_callback(
-                lambda _t: self._release_brain()
-            )
+            task.add_done_callback(lambda _t: self._release_brain())
+        if event.unified_msg_origin == master_umo or event.get_extra("irmia_chat_writer"):
+            return
+
+        # 原生会话仍以消息来源准入并交付；显式不绑定来源历史，避免生成错误的 writer。
+        core = MainAgentBuildConfig.from_config(self.context.get_config(umo=event.unified_msg_origin))
+        explicit = event.get_extra("provider_request")
+        if explicit is None and not matches_provider_wake_prefix(event, core.provider_wake_prefix):
+            return
+        if explicit is not None and explicit.conversation is None:
+            return
+        request, _ = await collect_initial_request(event, self.context, core)
+        if request is None:
+            return
+        master = await self._master_conversation(master_umo)
+        manager = self.context.conversation_manager
+        writer = await manager.create_event_writer(
+            master.cid, unified_msg_origin=master_umo, expected_revision=master.revision,
+        )
+        request.conversation = None
+        request.contexts = _parse_conv_history(master)
+        event.set_extra("provider_request", request)
+        event.set_extra("irmia_chat_writer", writer)
+
+    async def on_agent_done(self, event: Any, run_context: Any, response: Any) -> None:
+        """写回本轮共享历史；原会话只负责收消息和交付回复。"""
+        writer = event.get_extra("irmia_chat_writer")
+        if (
+            writer is None or event.is_stopped()
+            or getattr(response, "role", None) != "assistant"
+            or getattr(run_context, "run_end_reason", None) != "completed"
+        ):
+            return
+        event.set_extra("irmia_chat_writer", None)
+        messages = [m for m in run_context.messages if not m._no_save]
+        if messages and messages[0].role == "system":
+            messages = messages[1:]
+        await writer.start_turn({"kind": "astrmia_shared_chat", "umo": event.unified_msg_origin})
+        try:
+            await writer.save_history(dump_messages(messages), origin=PLUGIN_NAME)
+        except Exception:
+            event.stop_event()
+            await writer.finish_turn("failed")
+            raise
+        await writer.finish_turn("completed")
 
     # 钩子 3：LLM 请求前
 
@@ -869,11 +891,16 @@ class IrmiaRuntime:
         if not is_autonomous:
             self._last_active_event = event
         self._current_chat_event.set(event)
-
-        # 1. 全局唯一主脑历史绑定（聊天排队后重读最新存储；内部唤醒与定时任务自行绑定，不在此覆盖）
-        master_umo = await self.resolve_master_umo(cfg)
-        if master_umo and not is_autonomous:
-            await self._bind_master_conversation(master_umo, req)
+        if not is_autonomous and isinstance(event, AgentWakeupEvent) and event.source == "plugin":
+            # AstrHe 普通入口跳过程序化回合，这里仅补 SDK 聊天请求。
+            astrhe = self._active_astrhe()
+            plugins = event.plugins_name
+            if (
+                astrhe is not None and astrhe.enabled()
+                and (plugins is None or "astrbot_plugin_astrhe" in plugins)
+                and await astrhe.access.allows(umo)
+            ):
+                await astrhe.injector.inject_day_context(event, req)
 
         # 2. 持聊天回合的主脑锁后生成点名卡片：触发事实写 prompt 落盘，前情作临时块本轮可见
         mention_meta = (
@@ -1006,27 +1033,13 @@ class IrmiaRuntime:
             part.mark_as_temp()
             req.extra_user_content_parts.append(part)
 
-    async def _bind_master_conversation(self, master_umo: str, req: Any) -> None:
-        """把请求的 conversation 与 contexts 切到主脑会话。"""
-        try:
-            conv_mgr = getattr(self.context, "conversation_manager", None)
-            if conv_mgr is None:
-                return
-            cid = await conv_mgr.get_curr_conversation_id(master_umo)
-            if not cid:
-                pid, _, _ = parse_umo(master_umo)
-                cid = await conv_mgr.new_conversation(
-                    master_umo, platform_id=pid or None
-                )
-            master_conv = await conv_mgr.get_conversation(
-                master_umo, cid, create_if_not_exists=True
-            )
-            if master_conv is None:
-                return
-            req.conversation = master_conv
-            req.contexts = _parse_conv_history(master_conv)
-        except Exception as exc:
-            self.logger.debug(f"[IRMIA] 绑定全局主脑历史跳过: {exc}")
+    async def _master_conversation(self, master_umo: str) -> Any:
+        """取得主脑当前对话；历史写入仍由 AstrBot 的存储管理。"""
+        manager = self.context.conversation_manager
+        cid = await manager.get_curr_conversation_id(master_umo)
+        if not cid:
+            cid = await manager.new_conversation(master_umo)
+        return await manager.get_conversation(master_umo, cid)
 
     # 钩子 4：工具回执记账
 
@@ -1051,6 +1064,10 @@ class IrmiaRuntime:
             else:
                 res_text = str(tool_result or "").strip()
 
+            if alarm_job := event.get_extra("irmia_own_alarm"):
+                self.alarms.record_delivery(
+                    alarm_job, "sent" if res_text.startswith(SEND_OK_PREFIX) else "failed",
+                )
             if not res_text.startswith(SEND_OK_PREFIX):
                 return
             target_umo = res_text[len(SEND_OK_PREFIX) :].strip()
@@ -1430,138 +1447,137 @@ class IrmiaRuntime:
         finally:
             self._wake_running = False
 
-    def _has_astrhe(self) -> bool:
-        """检测环境是否已加载 AstrHe 工具或账本。"""
-        try:
-            tm = self.context.get_llm_tool_manager()
-            get_func = getattr(tm, "get_func", None)
-            if callable(get_func):
-                return get_func("astrhe_read_todos") is not None
-        except Exception:
-            pass
-        return bool(self.store.astrhe_db_path and self.store.astrhe_db_path.is_file())
-
     async def run_master_agent_turn(
         self,
-        event: Any,
+        event: AgentWakeupEvent,
         *,
-        req: Any,
+        req: ProviderRequest,
         max_steps: int,
         cfg: IrmiaConfig,
         scene: str,
         attach_send_tool: bool = True,
-        core_cfg: dict[str, Any] | None = None,
     ) -> Any:
-        """在主脑历史上运行自主轮次（心跳唤醒与定时任务共用）。
-
-        统一处理心跳模型覆写、压缩配置装配、SendMessageToUserTool 挂载、
-        _current_chat_event 作用域、build_main_agent(apply_reset=False)、
-        OnLLMRequestEvent 补发、reset_coro 与 step_until_done。
-        """
-        from astrbot.core.agent.tool import ToolSet
-        from astrbot.core.astr_main_agent import MainAgentBuildConfig, build_main_agent
-        from astrbot.core.config.agent_runner import resolve_context_compression_config
-        from astrbot.core.pipeline.context import call_event_hook
-        from astrbot.core.star.star_handler import EventType
-        from astrbot.core.tools.message_tools import SendMessageToUserTool
-
+        """运行不自动保存的主脑快照，仍由原生入口组装并过滤工具。"""
         if cfg.heartbeat_provider_id:
-            if self.context.get_provider_by_id(cfg.heartbeat_provider_id) is not None:
-                event.set_extra("selected_provider", cfg.heartbeat_provider_id)
-            else:
-                self.logger.warning(
-                    f"[IRMIA] 配置的心跳模型 {cfg.heartbeat_provider_id} 不存在，本次{scene}回退主脑默认模型"
-                )
-
-        if attach_send_tool:
-            if not getattr(req, "func_tool", None):
-                req.func_tool = ToolSet()
-            req.func_tool.add_tool(
-                self.context.get_llm_tool_manager().get_builtin_tool(
-                    SendMessageToUserTool
-                )
-            )
-
-        cfg_dict = (
-            core_cfg
-            if core_cfg is not None
-            else self.context.get_config(umo=event.unified_msg_origin)
-        )
-        provider_settings = cfg_dict.get("provider_settings", {}) or {}
-        runner_cfg = cfg_dict.get("agent_runner", {}).get("config", {}) or {}
-        persona_cfg = runner_cfg.get("persona", {}) or {}
-        misc_cfg = runner_cfg.get("misc", {}) or {}
-        build_cfg = MainAgentBuildConfig(
-            tool_call_timeout=int(misc_cfg.get("tool_call_timeout", 120) or 120),
-            fallback_provider_ids=runner_cfg.get("model", {}).get(
-                "fallback_provider_ids", []
-            ),
-            **resolve_context_compression_config(runner_cfg.get("compression", {})),
-            llm_safety_mode=bool(persona_cfg.get("safety_mode", True)),
-            safety_mode_strategy=str(
-                persona_cfg.get("safety_mode_strategy", "system_prompt")
-            ),
-            streaming_response=False,
-            computer_use_runtime=str(
-                provider_settings.get("computer_use_runtime", "none")
-            ),
-            sandbox_cfg=provider_settings.get("sandbox", {}) or {},
-            provider_settings=provider_settings,
-        )
-
-        event_token = self._current_chat_event.set(event)
-        try:
-            build_res = await build_main_agent(
-                event=event,
-                plugin_context=self.context,
-                config=build_cfg,
-                req=req,
-                apply_reset=False,
-            )
-            if not build_res:
+            if self.context.get_provider_by_id(cfg.heartbeat_provider_id) is None:
+                self.logger.warning(f"[AstrMia] {scene}模型未配置：{cfg.heartbeat_provider_id}")
                 return None
-
-            # 触发全局 OnLLMRequestEvent 钩子（使本插件及 AstrHe / LivingMemory 的注入全部生效）
-            await call_event_hook(event, EventType.OnLLMRequestEvent, req)
-            if build_res.reset_coro is not None:
-                await build_res.reset_coro
-
-            runner = build_res.agent_runner
+            event.set_extra("selected_provider", cfg.heartbeat_provider_id)
+        if event.get_extra("irmia_wake") and not self._heartbeat_session_allowed(event):
+            return None
+        admitted = await prepare_agent_input(self.context, event, streaming=False)
+        if admitted is None or (event.plugins_name is not None and PLUGIN_NAME not in event.plugins_name):
+            return None
+        config = replace(
+            MainAgentBuildConfig.from_config(self.context.get_config(umo=event.unified_msg_origin)),
+            call_request_hook=True,
+            enable_message_delivery=attach_send_tool,
+            streaming_response=False,
+            validate_provider_endpoint=True,
+        )
+        token = self._current_chat_event.set(event)
+        try:
+            result = await build_main_agent(
+                event=event, plugin_context=self.context, config=config, req=req,
+                plugin_tools=admitted.plugin_tools, plugin_skills=admitted.plugin_skills,
+            )
+            if result is None:
+                return None
+            runner = result.agent_runner
+            runner.run_context.context.permissions = admitted.permissions
             async for _ in runner.step_until_done(max_steps):
                 pass
             return runner
         finally:
-            self._current_chat_event.reset(event_token)
+            self._current_chat_event.reset(token)
 
-    async def persist_master_summary(
-        self,
-        master_umo: str,
-        event: Any,
-        req: Any,
-        summary_note: str,
-        *,
-        scene: str,
-    ) -> bool:
-        """持主脑锁重读最新主脑历史并安全追加自主轮次小结。"""
-        from astrbot.core.utils.history_saver import persist_agent_history
-
-        if req.conversation is None:
+    def _heartbeat_session_allowed(self, event: AgentWakeupEvent) -> bool:
+        """心跳从内部发起，仍遵守主脑会话的宿主名单。"""
+        settings = self.context.get_config(umo=event.unified_msg_origin).get("platform_settings", {})
+        target = {event.unified_msg_origin, event.session.session_id}
+        if target & {str(x).strip() for x in settings.get("id_blacklist") or ()}:
             return False
-        conv_mgr = self.context.conversation_manager
+        whitelist = {str(x).strip() for x in settings.get("id_whitelist") or () if str(x).strip()}
+        if not settings.get("enable_id_white_list") or not whitelist or event.get_platform_name() == "webchat":
+            return True
+        if AgentPermissions.from_event(event).is_admin:
+            exemption = "wl_ignore_admin_on_friend" if event.is_private_chat() else "wl_ignore_admin_on_group"
+            if settings.get(exemption):
+                return True
+        return bool(target & whitelist)
+
+    async def persist_master_summary(self, cid: str, text: str, *, message_id: str | None = None) -> None:
+        """在最新的主脑历史末尾追加小结，不覆盖并行聊天。"""
         async with self._brain_lock:
-            fresh_conv = await conv_mgr.get_conversation(
-                master_umo, req.conversation.cid
+            await self.context.conversation_manager.append_message(
+                text, cid=cid, message_id=message_id,
             )
-            if fresh_conv is None:
-                self.logger.warning(f"[IRMIA] {scene}小结跳过：主脑对话已不存在")
-                return False
-            req.conversation = fresh_conv
-            await persist_agent_history(
-                conv_mgr,
-                event=event,
-                req=req,
-                summary_note=summary_note,
+
+    async def _run_unbound_cron(self, event: AgentWakeupEvent) -> bool:
+        """接管未绑定原生会话的宿主任务；已有执行所有者的任务不碰。"""
+        cfg = self.cfg()
+        if not cfg.takeover_cron or event.agent_session is not None:
+            return False
+        master_umo = await self.resolve_master_umo(cfg)
+        if not master_umo:
+            return False
+        event.set_extra("irmia_native_cron", True)
+        try:
+            master = await self._master_conversation(master_umo)
+            req = ProviderRequest(prompt=event.message_str, contexts=_parse_conv_history(master))
+            runner = await self.run_master_agent_turn(
+                event, req=req, max_steps=cfg.wake_max_steps, cfg=cfg, scene="定时任务",
             )
+            result = runner.get_final_llm_resp() if runner else None
+            if result and result.role == "assistant":
+                await self.persist_master_summary(
+                    master.cid, f"[CronJob] {event.source_id}：{result.completion_text or '已完成'}",
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self.logger.exception("[AstrMia] 原生定时任务执行失败")
+        return True
+
+    async def _run_owned_alarm(self, event: AgentWakeupEvent) -> bool:
+        """只消费本插件名下确实已派发的闹钟，不处理其他插件的任务。"""
+        job_id = event.source_id
+        target = event.unified_msg_origin
+        if not job_id or self.alarms.lookup(job_id, target) is None:
+            return False
+        alarm = self.alarms.claim(job_id, target)
+        if alarm is None:
+            return True
+
+        event.set_extra("irmia_own_alarm", job_id)
+        outcome = "failed"
+        try:
+            if alarm["run_at"]:
+                await self.context.cron_manager.update_job(job_id, enabled=False)
+            master_umo = await self.resolve_master_umo()
+            if not master_umo:
+                self.logger.warning("[AstrMia] 未绑定主脑，闹钟未执行")
+                return True
+            master = await self._master_conversation(master_umo)
+            # 卡片只进入不落盘的执行快照。
+            req = ProviderRequest(prompt=alarm["note"], contexts=_parse_conv_history(master))
+            cfg = self.cfg()
+            runner = await self.run_master_agent_turn(
+                event, req=req, max_steps=cfg.wake_max_steps, cfg=cfg, scene="闹钟",
+            )
+            result = runner.get_final_llm_resp() if runner is not None else None
+            if result is not None and result.role == "assistant":
+                text = result.completion_text.strip() if result.completion_text else ""
+                summary = f"[CronJob] AstrMia 闹钟 #{alarm['id']}：{text}" if text else f"[CronJob] AstrMia 闹钟 #{alarm['id']} 已完成。"
+                await self.persist_master_summary(master.cid, summary)
+                outcome = "completed"
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            raise
+        except Exception as exc:
+            self.logger.error(f"[AstrMia] 闹钟 #{alarm['id']} 执行失败：{exc}")
+        finally:
+            self.alarms.settle(job_id, outcome)
         return True
 
     async def _run_wake_turn(
@@ -1570,30 +1586,23 @@ class IrmiaRuntime:
         firing: HeartbeatFiring,
     ) -> str:
         """不持主脑锁跑原生 Agent 唤醒，做过事则在末尾排队写入轻量小结。"""
-        from astrbot.core.provider.entities import ProviderRequest
-
         cfg = self.cfg()
         session = MessageSession.from_str(master_umo)
-        prompt_template = (
-            STANDALONE_HEARTBEAT_PROMPT
-            if cfg.heartbeat_prompt == DEFAULT_HEARTBEAT_PROMPT
-            and not self._has_astrhe()
-            else cfg.heartbeat_prompt
-        )
-        prompt_text = render_heartbeat_prompt(
-            prompt_template, firing.quiet_seconds, firing.idle_ticks
-        )
-
+        platform = self.context.get_platform_inst(session.platform_id)
+        if platform is None:
+            return "主脑会话的消息平台未启用，本次不唤醒。"
+        prompt_template = cfg.heartbeat_prompt
+        astrhe = self._active_astrhe()
+        if prompt_template == DEFAULT_HEARTBEAT_PROMPT and (astrhe is None or not astrhe.enabled()):
+            prompt_template = STANDALONE_HEARTBEAT_PROMPT
+        prompt_text = render_heartbeat_prompt(prompt_template, firing.quiet_seconds, firing.idle_ticks)
         wake_event = HeartbeatWakeEvent(
-            context=self.context,
-            session=session,
-            message=prompt_text,
-            extras={"irmia_wake": True},
-            message_type=session.message_type,
+            context=self.context, session=session, platform_meta=platform.meta(),
+            prompt=prompt_text, source="plugin", source_id=PLUGIN_NAME, role="admin",
         )
-        req = ProviderRequest()
-        await self._bind_master_conversation(master_umo, req)
-        req.prompt = prompt_text
+        wake_event.set_extra("irmia_wake", True)
+        master = await self._master_conversation(master_umo)
+        req = ProviderRequest(prompt=prompt_text, contexts=_parse_conv_history(master))
 
         runner = await self.run_master_agent_turn(
             wake_event,
@@ -1618,22 +1627,20 @@ class IrmiaRuntime:
         # 空拍（没调过工具）不调小结模型、不往主脑历史写任何东西
         if req.tool_calls_result:
             await self._append_wake_summary(
-                master_umo, wake_event, req, prompt_text, reply_text, cfg
+                master_umo, master.cid, req, prompt_text, reply_text, cfg
             )
         return reply_text or "（安静结束本拍，未外发消息）"
 
     async def _append_wake_summary(
         self,
         master_umo: str,
-        wake_event: Any,
+        cid: str,
         req: Any,
         prompt_text: str,
         reply_text: str,
         cfg: IrmiaConfig,
     ) -> None:
         """锁外生成轻量小结，锁内重读最新主脑历史并追加；生成失败只记日志。"""
-        if req.conversation is None:
-            return
         provider = await self.topic_summarizer.resolve_provider(
             master_umo, cfg.heartbeat_provider_id
         )
@@ -1653,15 +1660,8 @@ class IrmiaRuntime:
             return
         if not summary:
             return
-        wrote = await self.persist_master_summary(
-            master_umo,
-            wake_event,
-            req,
-            f"[IRMIA Wake] {summary}",
-            scene="唤醒",
-        )
-        if wrote:
-            self.logger.info(f"[IRMIA 唤醒小结] {summary}")
+        await self.persist_master_summary(cid, f"[IRMIA Wake] {summary}")
+        self.logger.info(f"[IRMIA 唤醒小结] {summary}")
 
     # 状态诊断
 
@@ -1675,18 +1675,11 @@ class IrmiaRuntime:
         sessions = await self.store.list_sessions(
             self.day_start_ts(cfg), include_unread=True
         )
-        astrhe_linked = (
-            "已连接"
-            if self.store.astrhe_db_path and self.store.astrhe_db_path.is_file()
-            else "未检测到（使用内置兜底账本）"
-        )
-
         lines = [
             "=== AstrMia 运行状态 ===",
             f"总开关：{'开启' if cfg.enabled else '关闭'}",
             f"全局主脑会话：{master_umo or '（待管理员首次私聊自动绑定）'}",
             f"话题概括：{'开启' if cfg.topic_summary_enabled else '关闭'}",
-            f"AstrHe 账本/关系本联动：{astrhe_linked}",
             f"工具已发到当前窗口时收起末尾回复：{'开启' if cfg.intercept_direct_reply else '关闭（默认直出，输出 [SILENT] 静默）'}",
             f"自主唤醒：{'开启' if cfg.heartbeat_enabled else '关闭'} "
             f"（区间 {dist.floor_ms / 60000:.0f}~{dist.ceil_ms / 60000:.0f}m · "

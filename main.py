@@ -10,10 +10,7 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star
 from astrbot.core.star.filter.permission import PermissionType
 
-try:
-    from .irmia.runtime import IrmiaRuntime
-except ImportError:  # pragma: no cover - 顶层直接导入兼容
-    from irmia.runtime import IrmiaRuntime
+from .irmia.runtime import IrmiaRuntime
 
 
 class AstrMiaPlugin(Star):
@@ -41,7 +38,7 @@ class AstrMiaPlugin(Star):
         filter.PlatformAdapterType.ALL, priority=sys.maxsize - 4
     )
     async def handle_incoming_message(self, event: AstrMessageEvent) -> None:
-        """AstrHe 记账后执行信箱分流、攒批与通知装配。"""
+        """写入本地账本，再执行信箱分流、攒批与通知装配。"""
         await self.runtime.on_incoming_event(event)
 
     @filter.on_waiting_llm_request(priority=sys.maxsize - 4)
@@ -58,6 +55,11 @@ class AstrMiaPlugin(Star):
     async def handle_llm_response(self, event: AstrMessageEvent, resp: Any) -> None:
         """标记已进入最终回复步。"""
         await self.runtime.on_llm_response(event, resp)
+
+    @filter.on_agent_done(priority=sys.maxsize - 4)
+    async def handle_agent_done(self, event: AstrMessageEvent, run_context: Any, resp: Any) -> None:
+        """向主脑写回本轮共享历史。"""
+        await self.runtime.on_agent_done(event, run_context, resp)
 
     @filter.on_llm_tool_respond()
     async def handle_tool_respond(

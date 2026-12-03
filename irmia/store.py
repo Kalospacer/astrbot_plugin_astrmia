@@ -8,6 +8,7 @@ import re
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -68,6 +69,45 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_fb_messages_umo_pmid
     WHERE platform_message_id IS NOT NULL AND platform_message_id != '';
 CREATE INDEX IF NOT EXISTS idx_fb_messages_umo_recalled_id
     ON fallback_messages(umo, recalled, id DESC);
+
+CREATE TABLE IF NOT EXISTS mia_todos (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    content TEXT NOT NULL,
+    visible_umos TEXT NOT NULL,
+    secret_from TEXT NOT NULL,
+    due_kind TEXT NOT NULL,
+    due_date TEXT NOT NULL,
+    show_from TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open',
+    note TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS mia_plans (
+    date TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    field TEXT NOT NULL,
+    text TEXT NOT NULL,
+    PRIMARY KEY(date, scope, field)
+);
+
+CREATE TABLE IF NOT EXISTS mia_alarms (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id TEXT NOT NULL DEFAULT '',
+    target_umo TEXT NOT NULL,
+    creator TEXT NOT NULL,
+    note TEXT NOT NULL,
+    run_at TEXT NOT NULL DEFAULT '',
+    cron TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'scheduled',
+    outcome TEXT NOT NULL DEFAULT '',
+    delivery TEXT NOT NULL DEFAULT ''
+);
+CREATE UNIQUE INDEX IF NOT EXISTS mia_alarms_job ON mia_alarms(job_id) WHERE job_id!='';
+
+CREATE TABLE IF NOT EXISTS contacts (
+    sender_id TEXT PRIMARY KEY,
+    alias TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS topic_segments (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -206,6 +246,12 @@ class IrmiaStore:
         async with self._lock:
             with self._db_lock:
                 self._ensure_conn()
+
+    @contextmanager
+    def transaction(self):
+        """在同一账本里完成一批同步 SQLite 操作。"""
+        with self._db_lock, self._ensure_conn() as conn:
+            yield conn
 
     async def close(self) -> None:
         """关闭数据库连接（含本插件状态库与复用的 AstrHe 只读连接）。"""
@@ -367,6 +413,12 @@ class IrmiaStore:
         if sid and sid in cmap:
             return cmap[sid]
         alias = self.get_astrhe_person_alias(sid)
+        if not alias:
+            with self._db_lock:
+                row = self._ensure_conn().execute(
+                    "SELECT alias FROM contacts WHERE sender_id=?", (sid,)
+                ).fetchone()
+            alias = row["alias"] if row else ""
         if alias:
             return alias
         card = sanitize_display_name(sender_card)
@@ -555,7 +607,17 @@ class IrmiaStore:
                         now_ts=now_ts,
                     )
                 conn.commit()
-                return int(cur.lastrowid) if cur.lastrowid else 0
+                return int(cur.lastrowid) if cur.rowcount else 0
+
+    async def recall_message(self, umo: str, platform_message_id: str) -> bool:
+        """将平台撤回的消息从未读和可读结果里排除。"""
+        async with self._lock:
+            with self._db_lock, self._ensure_conn() as conn:
+                row = conn.execute(
+                    "UPDATE fallback_messages SET recalled=1 WHERE umo=? AND platform_message_id=? AND recalled=0",
+                    (umo, platform_message_id),
+                )
+                return bool(row.rowcount)
 
     # 信箱状态与消息查询
 

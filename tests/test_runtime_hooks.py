@@ -105,10 +105,6 @@ class FakeEvent:
         return self._result
 
 
-class SilentNightEvent(FakeEvent):
-    """模拟 AstrHe 的夜间复盘静默事件。"""
-
-
 @dataclass
 class FakeConversation:
     cid: str = "master_cid_001"
@@ -142,6 +138,11 @@ class FakeContext:
 
     def get_config(self, umo: str | None = None) -> dict[str, Any]:
         return {"timezone": "Asia/Shanghai", "admins_id": ["114514"]}
+
+    def get_platform_inst(self, key: str):
+        from types import SimpleNamespace
+        from astrbot.core.platform.platform_metadata import PlatformMetadata
+        return SimpleNamespace(meta=lambda: PlatformMetadata("aiocqhttp", "offline", key))
 
     def get_provider_by_id(self, pid: str) -> Any:
         if pid in self.provider_ids:
@@ -189,13 +190,6 @@ def test_runtime_end_to_end_flow(tmp_path: Path) -> None:
         assert len(ctx.registered_tools) == 2
         assert ctx.registered_tools[0].name == "read_channel"
         assert ctx.registered_tools[1].name == "read_image"
-
-        # 1. AstrHe 的 SilentNightEvent 必须完全让路，不拦不改
-        night_ev = SilentNightEvent(
-            "aiocqhttp:GroupMessage:888888", "夜间测试", private=False
-        )
-        await rt.on_incoming_event(night_ev)
-        assert night_ev.stopped is False
 
         # 2. 管理员首次私聊：自动绑定 master_umo 并直接放行
         priv_ev = FakeEvent(
@@ -252,8 +246,7 @@ def test_runtime_end_to_end_flow(tmp_path: Path) -> None:
         assert grp_mention.get_extra("irmia_repeat_reads") == {}
         assert req.prompt == notice.permanent_prompt
         assert req.image_urls == []
-        assert req.conversation.cid == "master_cid_001"
-        assert req.contexts == [{"role": "user", "content": "主脑历史第一句"}]
+        assert req.conversation is None and req.contexts == []
         assert grp_mention.role == "member"
         assert len(req.extra_user_content_parts) == 2
         temp_part = req.extra_user_content_parts[0]
@@ -487,7 +480,7 @@ def test_wake_tool_message_sends_immediately(
     """心跳工具消息直接送达，不等待普通聊天的最终回复步骤。"""
     from types import SimpleNamespace
     from astrbot.core.platform.message_session import MessageSession
-    from astrbot.core.tools.message_tools import SendMessageToUserTool
+    from astrbot.core.astr_agent_runtime.tools.message_tools import SendMessageToUserTool
     from irmia.runtime import HeartbeatWakeEvent
 
     async def _run() -> None:
@@ -509,12 +502,15 @@ def test_wake_tool_message_sends_immediately(
             event = HeartbeatWakeEvent(
                 context=ctx,
                 session=session,
-                message="heartbeat",
-                extras={"irmia_wake": True},
-                message_type=session.message_type,
+                platform_meta=ctx.get_platform_inst(session.platform_id).meta(),
+                prompt="heartbeat",
+                source="plugin",
+                source_id="astrbot_plugin_astrmia",
+                role="admin",
             )
+            event.set_extra("irmia_wake", True)
             await rt.on_llm_request(event, FakeReq(prompt="heartbeat"))
-            wrapper = SimpleNamespace(context=SimpleNamespace(event=event, context=ctx))
+            wrapper = SimpleNamespace(context=SimpleNamespace(event=event, context=ctx, _output_turn=None, send_to_user=True))
             result = await SendMessageToUserTool().call(
                 wrapper,
                 messages=[{"type": "plain", "text": "主动问候"}],
@@ -626,7 +622,7 @@ def test_tool_reply_is_recorded_once(
         MessageEventResult,
         ResultContentType,
     )
-    from astrbot.core.tools.message_tools import SendMessageToUserTool
+    from astrbot.core.astr_agent_runtime.tools.message_tools import SendMessageToUserTool
 
     async def _run() -> None:
         umo = "aiocqhttp:FriendMessage:114514"
@@ -645,7 +641,7 @@ def test_tool_reply_is_recorded_once(
         event = FakeEvent(umo, "问题", private=True, role="admin")
         try:
             await rt.on_llm_request(event, FakeReq(prompt="问题"))
-            wrapper = SimpleNamespace(context=SimpleNamespace(event=event, context=ctx))
+            wrapper = SimpleNamespace(context=SimpleNamespace(event=event, context=ctx, _output_turn=None, send_to_user=True))
             tool = SendMessageToUserTool()
             args = {
                 "messages": [{"type": "plain", "text": "唯一的工具回复"}],
@@ -860,37 +856,15 @@ async def test_wake_final_silent_text_is_discarded(
     )
     await rt.initialize()
     try:
-        runner = SimpleNamespace(
-            step_until_done=Mock(return_value=AsyncMock()),
-            get_final_llm_resp=Mock(
-                return_value=SimpleNamespace(completion_text="不该外发的说明。[SILENT]")
-            ),
-        )
-        monkeypatch.setattr(
-            "astrbot.core.astr_main_agent.build_main_agent",
-            AsyncMock(
-                return_value=SimpleNamespace(agent_runner=runner, reset_coro=None)
-            ),
-        )
-        monkeypatch.setattr(
-            "astrbot.core.pipeline.context.call_event_hook", AsyncMock()
-        )
-        monkeypatch.setattr("astrbot.core.agent.tool.ToolSet.add_tool", Mock())
-        monkeypatch.setattr(
-            rt,
-            "_bind_master_conversation",
-            AsyncMock(side_effect=None),
-        )
+        async def run(_event, *, req, **_):
+            if tool_activity:
+                req.tool_calls_result = ["tool"]
+            return SimpleNamespace(get_final_llm_resp=lambda: SimpleNamespace(
+                role="assistant", completion_text="不该外发的说明。[SILENT]",
+            ))
+        monkeypatch.setattr(rt, "run_master_agent_turn", run)
         summary = AsyncMock()
         monkeypatch.setattr(rt, "_append_wake_summary", summary)
-        monkeypatch.setattr(
-            "astrbot.core.provider.entities.ProviderRequest",
-            Mock(
-                return_value=SimpleNamespace(
-                    tool_calls_result=["tool"] if tool_activity else []
-                )
-            ),
-        )
 
         result = await rt._run_wake_turn(
             master,
@@ -911,135 +885,34 @@ async def test_wake_final_silent_text_is_discarded(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "raw_prompt, has_astrhe, expect_astrhe, expect_custom",
-    [
-        ("", True, True, False),
-        ("", False, False, False),
-        ("DEFAULT", False, False, False),
-        ("自定义心跳 {quiet_min}m #{idle_ticks}", False, False, True),
-    ],
-)
-async def test_wake_prompt_adapts_to_astrhe_presence(
-    tmp_path, monkeypatch, raw_prompt, has_astrhe, expect_astrhe, expect_custom
-):
-    """未自定义心跳提示词时按是否安装 AstrHe 自动切换默认文案，自定义文案原样生效。"""
+@pytest.mark.parametrize("raw_prompt", ["", "DEFAULT", "自定义心跳 {quiet_min}m #{idle_ticks}"])
+async def test_wake_prompt_uses_local_tools_and_preserves_custom_text(tmp_path, monkeypatch, raw_prompt):
+    """默认心跳用本地工具；自定义提示保留占位符语义。"""
     from types import SimpleNamespace
-    from unittest.mock import AsyncMock, Mock
-
     from irmia.config import DEFAULT_HEARTBEAT_PROMPT
     from irmia.heartbeat import HeartbeatFiring
 
     master = "aiocqhttp:FriendMessage:114514"
-    captured: list[str] = []
-
-    class _FakeToolMgr:
-        def get_builtin_tool(self, _cls):
-            return None
-
-        def get_func(self, name: str):
-            return object() if (has_astrhe and name == "astrhe_read_todos") else None
-
     ctx = FakeContext()
-    ctx.get_llm_tool_manager = Mock(return_value=_FakeToolMgr())
-    cfg: dict[str, Any] = {"master_umo": master, "heartbeat_enabled": False}
-    if raw_prompt == "DEFAULT":
-        cfg["heartbeat_prompt"] = DEFAULT_HEARTBEAT_PROMPT
-    elif raw_prompt:
-        cfg["heartbeat_prompt"] = raw_prompt
+    cfg = {"master_umo": master, "heartbeat_enabled": False}
+    if raw_prompt:
+        cfg["heartbeat_prompt"] = DEFAULT_HEARTBEAT_PROMPT if raw_prompt == "DEFAULT" else raw_prompt
+    rt = IrmiaRuntime(ctx, cfg, logging.getLogger("test"), data_dir=tmp_path)
+    captured = []
 
-    rt = IrmiaRuntime(
-        ctx,
-        cfg,
-        logging.getLogger("test"),
-        data_dir=tmp_path,
-    )
+    async def run(_event, *, req, **_kwargs):
+        captured.append(req.prompt)
+        return SimpleNamespace(get_final_llm_resp=lambda: SimpleNamespace(completion_text=""))
+    monkeypatch.setattr(rt, "run_master_agent_turn", run)
     await rt.initialize()
     try:
-        runner = SimpleNamespace(
-            step_until_done=Mock(return_value=AsyncMock()),
-            get_final_llm_resp=Mock(return_value=SimpleNamespace(completion_text="")),
-        )
-
-        async def _fake_build(**kwargs):
-            captured.append(kwargs["req"].prompt)
-            return SimpleNamespace(agent_runner=runner, reset_coro=None)
-
-        monkeypatch.setattr("astrbot.core.astr_main_agent.build_main_agent", _fake_build)
-        monkeypatch.setattr(
-            "astrbot.core.pipeline.context.call_event_hook", AsyncMock()
-        )
-        monkeypatch.setattr("astrbot.core.agent.tool.ToolSet.add_tool", Mock())
-        monkeypatch.setattr(rt, "_bind_master_conversation", AsyncMock())
-        monkeypatch.setattr(
-            "astrbot.core.provider.entities.ProviderRequest",
-            Mock(return_value=SimpleNamespace(prompt="", tool_calls_result=[])),
-        )
-
-        await rt._run_wake_turn(
-            master,
-            HeartbeatFiring(
-                quiet_seconds=120, probability=1, roll=0, idle_ticks=3, alpha=1
-            ),
-        )
-
+        await rt._run_wake_turn(master, HeartbeatFiring(120, 3, 1, 0, 1))
         assert len(captured) == 1
-        prompt = captured[0]
-        if expect_custom:
-            assert prompt == "自定义心跳 2.0m #3"
-        elif expect_astrhe:
-            assert "astrhe_read_todos" in prompt
-            assert "2.0 分钟" in prompt and "第 3 次" in prompt
+        if raw_prompt.startswith("自定义"):
+            assert captured[0] == "自定义心跳 2.0m #3"
         else:
-            assert "astrhe_" not in prompt
-            assert "read_channel" in prompt and "send_message_to_user" in prompt
-            assert "2.0 分钟" in prompt and "第 3 次" in prompt
-    finally:
-        await rt.terminate()
-
-
-@pytest.mark.asyncio
-async def test_llm_request_injects_unread_status_and_brief_guidance(tmp_path):
-    """on_llm_request 注入的会话清单标明真实未读/无新消息，自述明确引导跳过无新消息会话。"""
-    master = "aiocqhttp:FriendMessage:114514"
-    grp_umo = "aiocqhttp:GroupMessage:888888"
-    ctx = FakeContext()
-    rt = IrmiaRuntime(
-        ctx,
-        {
-            "master_umo": master,
-            "heartbeat_enabled": False,
-            "group_batch_window_sec": 0,
-            "topic_summary_enabled": False,
-            "image_keep_days": 0,
-            "read_channel_image_enabled": False,
-        },
-        logging.getLogger("test"),
-        data_dir=tmp_path,
-    )
-    await rt.initialize()
-    try:
-        priv_ev = FakeEvent(master, "你好", private=True, sender_id="114514", role="admin")
-        await rt.on_incoming_event(priv_ev)
-
-        # 群聊第 1 条建档即已读，随后再进 2 条未点名未读消息
-        for idx, text in enumerate(("建档首条", "未读第一条", "未读第二条"), start=1):
-            ev = FakeEvent(grp_umo, text, private=False, at_bot=False, sender_id="222222")
-            ev.message_obj.message_id = f"grp_unread_{idx}"
-            await rt.on_incoming_event(ev)
-
-        req = FakeReq(prompt="你好")
-        req.system_prompt = ""  # type: ignore[attr-defined]
-        await rt.on_llm_request(priv_ev, req)
-
-        assert "标「无新消息」的会话无需调用 read_channel" in req.system_prompt  # type: ignore[attr-defined]
-        injected = req.extra_user_content_parts[-1].text
-        session_lines = {
-            line.split("｜sid ")[1].split("｜")[0]: line
-            for line in injected.splitlines()
-            if "｜sid " in line
-        }
-        assert "｜无新消息｜" in session_lines[master]
-        assert "｜未读 2 条｜" in session_lines[grp_umo]
+            assert "astrmia_read_todos" not in captured[0] and "astrhe_" not in captured[0]
+            assert "read_channel" in captured[0] and "send_message_to_user" in captured[0]
+            assert "2.0 分钟" in captured[0] and "第 3 次" in captured[0]
     finally:
         await rt.terminate()

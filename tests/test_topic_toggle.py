@@ -247,16 +247,13 @@ def test_wake_summary_uses_heartbeat_provider(
         summarize = AsyncMock(return_value="看过群聊")
         monkeypatch.setattr("irmia.runtime.summarize_wake", summarize)
         persist = AsyncMock()
-        monkeypatch.setattr(
-            "astrbot.core.utils.history_saver.persist_agent_history", persist
-        )
+        monkeypatch.setattr(ctx.conversation_manager, "append_message", persist, raising=False)
         try:
             req = SimpleNamespace(
                 conversation=ctx.conversation_manager.conv, tool_calls_result=[]
             )
-            event = FakeEvent(MASTER_UMO, "心跳", private=True)
             await runtime._append_wake_summary(
-                MASTER_UMO, event, req, "心跳提示", "", runtime.cfg()
+                MASTER_UMO, req.conversation.cid, req, "心跳提示", "", runtime.cfg()
             )
             resolve.assert_awaited_once_with(MASTER_UMO, provider_id)
             assert summarize.await_args.args[0] is provider
@@ -361,7 +358,7 @@ def test_tool_descriptions_hot_reload_on_config_change(tmp_path: Path) -> None:
 def test_wake_summary_skips_when_conversation_missing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """锁内重读主脑对话返回 None 时安全跳过，不调用 persist_agent_history。"""
+    """主脑对话已删除时原生写入拒绝，唤醒不误报小结已保存。"""
 
     async def run() -> None:
         ctx = FakeContext()
@@ -379,18 +376,17 @@ def test_wake_summary_skips_when_conversation_missing(
             "irmia.runtime.summarize_wake", AsyncMock(return_value="看过群聊")
         )
         persist = AsyncMock()
-        monkeypatch.setattr(
-            "astrbot.core.utils.history_saver.persist_agent_history", persist
-        )
+        monkeypatch.setattr(ctx.conversation_manager, "append_message", persist, raising=False)
         try:
+            persist.side_effect = ValueError("Conversation is not accessible")
             req = SimpleNamespace(
                 conversation=SimpleNamespace(cid="gone_cid"), tool_calls_result=[]
             )
-            event = FakeEvent(MASTER_UMO, "心跳", private=True)
-            await runtime._append_wake_summary(
-                MASTER_UMO, event, req, "心跳提示", "", runtime.cfg()
-            )
-            persist.assert_not_awaited()
+            with pytest.raises(ValueError, match="not accessible"):
+                await runtime._append_wake_summary(
+                    MASTER_UMO, req.conversation.cid, req, "心跳提示", "", runtime.cfg()
+                )
+            persist.assert_awaited_once()
         finally:
             await runtime.terminate()
 
