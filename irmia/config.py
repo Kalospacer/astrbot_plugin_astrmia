@@ -250,6 +250,10 @@ def load_irmia_config(raw: dict[str, Any] | None) -> IrmiaConfig:
         _group_int("heartbeat_options", "target_mean_min", 15),
     )
 
+    heartbeat_prompt = str(cfg.get("heartbeat_prompt") or "").strip()
+    if heartbeat_prompt == DEFAULT_HEARTBEAT_PROMPT.replace("astrhe_", "astrmia_"):
+        heartbeat_prompt = DEFAULT_HEARTBEAT_PROMPT
+
     return IrmiaConfig(
         enabled=bool(cfg.get("enabled", True)),
         master_umo=str(cfg.get("master_umo", "") or "").strip(),
@@ -263,9 +267,7 @@ def load_irmia_config(raw: dict[str, Any] | None) -> IrmiaConfig:
         topic_cooldown_sec=_group_int("topic_options", "cooldown_sec", 180, minimum=0),
         heartbeat_enabled=bool(cfg.get("heartbeat_enabled", True)),
         heartbeat_provider_id=str(cfg.get("heartbeat_provider_id", "") or "").strip(),
-        heartbeat_prompt=(
-            str(cfg.get("heartbeat_prompt", "") or "").strip() or DEFAULT_HEARTBEAT_PROMPT
-        ),
+        heartbeat_prompt=heartbeat_prompt or DEFAULT_HEARTBEAT_PROMPT,
         heartbeat_floor_min=floor_min,
         heartbeat_ceil_min=ceil_min,
         heartbeat_target_mean_min=target_mean,

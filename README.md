@@ -17,7 +17,7 @@
 - **活跃对话跟进**：机器人在群里发言后的几分钟内，有人没带 @ 接话时由判定模型决定是否唤醒
 - **话题概括**：由小模型分段总结群聊，用于会话清单与 read_channel 分段目录（可关闭）
 - **群聊识图**：群内图片自动生成文字描述，供模型与 read_image 工具使用
-- **AstrHe 联动**：安装 [AstrHe](https://github.com/Kalospacer/astrbot_plugin_astrhe) 后共用聊天账本与联系人备注，未安装亦可独立使用
+- **共用账本、关系本、待办与规划**：合装时实时读取 AstrHe 已记录的会话与联系人别名，待办和规划使用 AstrHe 原工具；未由 AstrHe 记录的会话仍由 AstrMia 记账
 
 ## 工作方式
 
@@ -79,7 +79,17 @@ https://github.com/Kalospacer/astrbot_plugin_astrmia
 git clone https://github.com/Kalospacer/astrbot_plugin_astrmia
 ```
 
-> 需要 AstrBot `>= 4.16`。
+> 需要 AstrBot `>= 4.30.2`。合装使用包含兼容工具的 AstrHe 0.5.1 分支。
+
+## 旧档导入
+
+此步骤只在需要接续旧资料时执行。先用 SQLite 备份工具分别生成旧 AstrHe 数据库和 AstrMia `irmia_state.db` 的离线副本，再运行：
+
+```bash
+python -m ops.import_persistent /path/astrhe-backup.db /path/irmia_state-copy.db
+```
+
+待办与规划由 AstrHe 继续使用原数据库；此脚本只接续消息、联系人及历史闹钟，不复制待办与规划。默认只检查副本。确认结果后加 `--apply` 才写入目标副本。导入的闹钟为未启用状态；先核对旧任务已经停止，再通过 AstrMia 工具为该闹钟改期启用。插件不在运行时直接打开旧备份。
 
 ## 快速上手
 
@@ -96,11 +106,11 @@ git clone https://github.com/Kalospacer/astrbot_plugin_astrmia
 | `enabled` | `true` | 插件总开关。关闭后群消息不进信箱、不注入共享记忆、不自主唤醒 |
 | `master_umo` | 空 | 全局共享记忆绑定的会话（unified_msg_origin），留空时首次管理员私聊自动绑定 |
 | `mention_keywords` | `[]` | 群聊唤醒关键词，正文命中任一即唤醒（大小写不敏感）；@ 与私聊始终唤醒 |
-| `contacts_map` | `[]` | 联系人备注，每行一条 `QQ号或群号 = 显示名`，优先于 AstrHe 关系本 |
+| `contacts_map` | `[]` | 联系人备注，每行一条 `QQ号或群号 = 显示名`，优先于本地联系人备注 |
 | `group_batch_window_sec` | `3` | 消息合并等待秒数，窗口内的连续消息合并为一次对话轮；`0` 禁用合并 |
 | `mention_inline_enabled` | `true` | 点名通知附带命中的消息与前后文并标记已读 |
 | `intercept_direct_reply` | `false` | 本轮已用工具向当前会话发送过消息时，丢弃模型末尾直出文本 |
-| `takeover_cron` | `true` | 定时任务在共享记忆上执行并写回小结，使用 `heartbeat_provider_id` 模型；关闭或未绑定主会话时走 AstrBot 原生流程 |
+| `takeover_cron` | `true` | 未绑定独立会话的原生定时任务在主脑执行并写回小结；关闭或未绑定主会话时走 AstrBot 原生流程。AstrMia 自有闹钟独立按配置运行 |
 
 ### 自主唤醒
 
@@ -108,7 +118,7 @@ git clone https://github.com/Kalospacer/astrbot_plugin_astrmia
 |---|---|---|
 | `heartbeat_enabled` | `true` | 空闲时按概率周期性触发主动对话轮；关闭后仅响应 @、关键词与私聊 |
 | `heartbeat_provider_id` | 空 | 唤醒对话轮、唤醒小结与接管的定时任务共用的模型，留空使用主会话默认模型 |
-| `heartbeat_prompt` | 内置文案 | 唤醒时注入的指令，支持 `{quiet_min}` 与 `{idle_ticks}` 占位符；留空或未修改默认时按是否安装 AstrHe 自动适配 |
+| `heartbeat_prompt` | 内置文案 | 唤醒时注入的指令，支持 `{quiet_min}` 与 `{idle_ticks}` 占位符；留空使用内置的 AstrMia 工具提示 |
 | `heartbeat_quiet_enabled` | `false` | 夜间免打扰，时段内暂停自主唤醒抽签 |
 | `heartbeat_quiet_start_hour` | `22` | 免打扰开始整点（0~23），晚于结束整点表示跨零点窗口 |
 | `heartbeat_quiet_end_hour` | `8` | 免打扰结束整点（0~23） |
